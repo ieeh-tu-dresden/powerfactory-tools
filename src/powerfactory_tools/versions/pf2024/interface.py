@@ -47,7 +47,9 @@ from powerfactory_tools.versions.pf2024.types import UnitSystem
 from powerfactory_tools.versions.pf2024.types import ValidPFValue
 
 if t.TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Iterable
+    from collections.abc import Mapping
     from types import TracebackType
 
     import typing_extensions as te
@@ -1997,9 +1999,9 @@ class PowerFactoryInterface:
         self,
         *,
         name: str,
-        class_name: str,
+        class_name: str | PFClassId,
         location: PFTypes.DataObject,
-        data: dict[str, ValidPFValue] | None = None,
+        data: Mapping[str, ValidPFValue | enum.Enum] | None = None,
         force: bool = False,
         update: bool = True,
     ) -> PFTypes.DataObject | None:
@@ -2010,33 +2012,33 @@ class PowerFactoryInterface:
 
         Keyword Arguments:
             name {str} -- The name of the grid variant to be created.
-            class_name {str} -- The PowerFactory class name string for the type of object.
+            class_name {str | PFClassId} -- The PowerFactory class name string or PFClassId enum for the type of object.
             location {PFTypes.DataObject} -- The directory the object should be created in.
-            data {dict[str, ValidPFValue] | None} -- A dictionary with name-value-pairs of object attributes (default: {None}).
+            data {Mapping[str, ValidPFValue | enum.Enum] | None} -- A mapping with name-value-pairs of object attributes (default: {None}).
             force {bool} -- Flag to force the creation of the object nonetheless if it already exits (default: {False}).
             update {bool} -- Flag to update object attributes if objects already exists (default: {True}).
 
         Returns:
             {PFTypes.DataObject | None} -- the created object
         """
-
-        _elements = self.elements_of(location, pattern=f"{name}.{class_name}")
+        class_name_str = class_name.value if isinstance(class_name, PFClassId) else class_name
+        _elements = self.elements_of(location, pattern=f"{name}.{class_name_str}")
         element = self.first_of(_elements)
         if element is not None and not force:
             if not update:
                 loguru.logger.warning(
                     "{object_name}.{class_name} already exists. Use force=True to create it anyway or update=True to update it.",
                     object_name=name,
-                    class_name=class_name,
+                    class_name=class_name_str,
                 )
         else:
-            element = location.CreateObject(class_name, name)
+            element = location.CreateObject(class_name_str, name)
             update = True
 
         if element is not None and data is not None and update:
             return self.update_object(element, data=data)
         # Update project folders if (new) object is not a VARIABLE_MONITOR
-        if class_name != PFClassId.VARIABLE_MONITOR.value:
+        if class_name_str != PFClassId.VARIABLE_MONITOR.value:
             self.load_project_folders_from_pf_db()
         return element
 
@@ -2045,32 +2047,104 @@ class PowerFactoryInterface:
         element: PFTypes.DataObject,
         /,
         *,
-        data: dict[str, ValidPFValue],
+        data: Mapping[str, ValidPFValue | enum.Enum],
     ) -> PFTypes.DataObject:
         for key, value in data.items():
             if hasattr(element, key):
-                setattr(element, key, value)
+                self.update_value(element, attribute=key, value=value)
 
         self.load_project_folders_from_pf_db()
         return element
 
-    # WARNING: does not work properly for now
-    def update_value(
-        self,
-        /,
-        *,
-        element: str | float | bool | enum.Enum,
-        value: str | float | bool | enum.Enum,
-    ) -> str | float | bool | enum.Enum:
-        match value:
-            case str() | int() | float() | bool():
-                element = value
-            case enum.Enum():
-                element = value.value
-            case _:
-                msg = f"Value type {value.__class__} not supported."
-                raise ValueError(msg)
+    @staticmethod
+    def _is_pf_number(value: object) -> bool:
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
 
+    @staticmethod
+    def _is_pf_data_object(value: object) -> bool:
+        return value is None or (
+            not isinstance(value, (bool, int, float, str, list, dict)) and hasattr(value, "GetClassName")
+        )
+
+    @classmethod
+    def _is_valid_pf_attribute_value(cls, attr_type_name: str, value: object) -> bool:
+        validators: dict[str, Callable[[object], bool]] = {
+            PFTypes.AttributeType.INTEGER.value: lambda v: isinstance(v, int),
+            PFTypes.AttributeType.INTEGER64.value: lambda v: isinstance(v, int),
+            PFTypes.AttributeType.DOUBLE.value: cls._is_pf_number,
+            PFTypes.AttributeType.STRING.value: lambda v: isinstance(v, str),
+            PFTypes.AttributeType.OBJECT.value: cls._is_pf_data_object,
+            PFTypes.AttributeType.INTEGER_VEC.value: lambda v: (
+                isinstance(v, list) and all(isinstance(x, int) for x in v)
+            ),
+            PFTypes.AttributeType.INTEGER64_VEC.value: lambda v: (
+                isinstance(v, list) and all(isinstance(x, int) for x in v)
+            ),
+            PFTypes.AttributeType.DOUBLE_VEC.value: lambda v: (
+                isinstance(v, list) and all(cls._is_pf_number(x) for x in v)
+            ),
+            PFTypes.AttributeType.DOUBLE_MAT.value: lambda v: (
+                isinstance(v, list)
+                and all(isinstance(row, list) and all(cls._is_pf_number(x) for x in row) for row in v)
+            ),
+            PFTypes.AttributeType.STRING_VEC.value: lambda v: (
+                isinstance(v, list) and all(isinstance(x, str) for x in v)
+            ),
+            PFTypes.AttributeType.OBJECT_VEC.value: lambda v: (
+                isinstance(v, list) and all(cls._is_pf_data_object(x) for x in v)
+            ),
+        }
+        validator = validators.get(attr_type_name)
+        return validator is not None and validator(value)
+
+    @classmethod
+    def update_value(
+        cls,
+        element: PFTypes.DataObject,
+        *,
+        attribute: str,
+        value: ValidPFValue | enum.Enum | list[enum.Enum] | list[list[float]],
+    ) -> PFTypes.DataObject:
+        """Update a single attribute value of a PowerFactory object with runtime type validation.
+
+        Unwraps ``enum.Enum`` values (and enum elements inside lists) to their underlying
+        PowerFactory primitive values and verifies compatibility against
+        ``element.GetAttributeType(attribute)`` before assigning the attribute.
+
+        Arguments:
+            element {PFTypes.DataObject} -- The PowerFactory object whose attribute is updated.
+
+        Keyword Arguments:
+            attribute {str} -- Name of the attribute on ``element`` to update.
+            value {ValidPFValue | enum.Enum | list[enum.Enum] | list[list[float]]} -- New value to assign.
+
+        Raises:
+            AttributeError: If ``attribute`` does not exist on ``element``.
+            TypeError: If ``value`` does not match the PowerFactory attribute type.
+
+        Returns:
+            {PFTypes.DataObject} -- The updated PowerFactory object.
+        """
+        attr_type_name = element.GetAttributeType(attribute).name
+        if attr_type_name == PFTypes.AttributeType.INVALID.value:
+            msg = f"Attribute '{attribute}' does not exist on element '{element.loc_name}'."
+            raise AttributeError(msg)
+
+        if isinstance(value, enum.Enum):
+            resolved_value: object = value.value
+        elif isinstance(value, list):
+            resolved_value = [v.value if isinstance(v, enum.Enum) else v for v in value]
+        else:
+            resolved_value = value
+
+        if not cls._is_valid_pf_attribute_value(attr_type_name, resolved_value):
+            msg = (
+                f"Value of type {type(resolved_value).__name__!r} is not valid for attribute '{attribute}' "
+                f"of element '{element.loc_name}' (expected PowerFactory AttributeType '{attr_type_name}')."
+            )
+            raise TypeError(msg)
+
+        setattr(element, attribute, resolved_value)
         return element
 
     @staticmethod
